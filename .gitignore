@@ -1,0 +1,12 @@
+/build/
+*.app/
+.DS_Store
+__pycache__/
+*.log
+target
+last.json
+.env*
+*.pem
+*.key
+*.p12
+*.keychain*
