@@ -233,7 +233,15 @@ enum PhoneLock {
  guard p.isRunning,valid() else{return false}
  phase="已提交一次按键，但未确认解锁。请查看手机，勿连续重试。"; try output.write(contentsOf:events)
  timing.mark()
- let ok=confirmed(dev,expected,locked:false) && valid()
+ var ok=confirmed(dev,expected,locked:false) && valid()
+ // Only recheck identity and lock state. Never replay input.
+ if !ok && valid() {
+ Thread.sleep(forTimeInterval:0.35)
+ if valid() {
+ let snapshot=shell(dev,"getprop ro.serialno; "+status,limit:1.5)
+ ok=snapshot.hasPrefix(expected+"\n") && state(snapshot)==false && valid()
+ }
+ }
  timing.mark()
  return ok
  }catch{}
@@ -387,8 +395,36 @@ struct LinkHealth {
  return (-1,-1)
  }
 }
+// Read the live Space order only at launch, activation and Space changes.
+// macOS has no public API for the ordinal of the active desktop.
+enum MirrorDesktop {
+ static func first(_ display:[String:Any])->Bool? {
+ guard let spaces=display["Spaces"] as? [[String:Any]],
+       let desktop=spaces.first(where:{ ($0["type"] as? Int)==0 }),
+       let first=desktop["ManagedSpaceID"] as? NSNumber,
+       let current=display["Current Space"] as? [String:Any],
+       let active=current["ManagedSpaceID"] as? NSNumber else{return nil}
+ return first==active
+ }
+ static func active()->Bool {
+ typealias Connection = @convention(c) ()->Int32
+ typealias Displays = @convention(c) (Int32)->Unmanaged<CFArray>?
+ if let handle=dlopen(nil,RTLD_NOW) {
+ defer {dlclose(handle)}
+ if let c=dlsym(handle,"CGSMainConnectionID"),let f=dlsym(handle,"CGSCopyManagedDisplaySpaces"),
+    let list=unsafeBitCast(f,to:Displays.self)(unsafeBitCast(c,to:Connection.self)())?.takeRetainedValue() as? [[String:Any]],
+    let display=list.first,let result=first(display){return result}
+ }
+ // Fall back to the system's saved Space layout on other macOS releases.
+ if let config=UserDefaults.standard.persistentDomain(forName:"com.apple.spaces")?["SpacesDisplayConfiguration"] as? [String:Any],
+ let data=config["Management Data"] as? [String:Any],let monitors=data["Monitors"] as? [[String:Any]],let display=monitors.first,let result=first(display){return result}
+ return true
+ }
+}
 class Launcher:NSObject,NSApplicationDelegate {
  var health=LinkHealth()
+ var videoStartedAt=0.0
+ var startupRetryAt = -Double.infinity
  var recovering=false
  func confirmLink(_ epoch:Int,_ stamp:Int,_ dev:String,_ latency:Double){
  let target=usbID
@@ -414,6 +450,12 @@ class Launcher:NSObject,NSApplicationDelegate {
  }
  }
 
+ // Inspect connected outputs, not the active stream (REMOTE_SUBMIX during forwarding).
+ static let mediaProbe = #"dumpsys audio | sed -En '/^ *Connected devices: *$/,/^ *$/ { /^ *Connected devices:/p; /DeviceInfo: type:0x(80|100|200|20000000) /s/.*/BT_MEDIA/p; }'"#
+ var bluetoothMedia=false
+ static func wantsMacAudio(_ state:String, _ bluetooth:Bool)->Bool {
+ state=="off" && !bluetooth
+ }
  var audio:Process?
  var routingEpoch=0
  var retryAudioAt=Date.distantPast
@@ -434,7 +476,7 @@ class Launcher:NSObject,NSApplicationDelegate {
  let dev=device,stamp=lockRevision
  DispatchQueue.global(qos:.utility).async {
  let begin=ProcessInfo.processInfo.systemUptime
- let snapshot=PhoneLock.shell(dev,"dumpsys SurfaceFlinger --displays | grep -E 'connectionType=|powerMode='; "+PhoneLock.status+"; getprop ro.serialno")
+ let snapshot=PhoneLock.shell(dev,"dumpsys SurfaceFlinger --displays | grep -E 'connectionType=|powerMode='; "+PhoneLock.status+"; "+Launcher.mediaProbe+"; getprop ro.serialno")
  let latency=ProcessInfo.processInfo.systemUptime-begin
  let state=self.parsePanel(snapshot)
  let keyguard=snapshot.hasSuffix("\n"+self.usbID) ? PhoneLock.state(snapshot) : nil
@@ -446,14 +488,18 @@ class Launcher:NSObject,NSApplicationDelegate {
  self.confirmLink(epoch,stamp,dev,latency);return
  }
  } else {self.health.reset()}
- if !state.isEmpty {self.lastDark=state=="off"}
+ if snapshot.contains("Connected devices:") {
+ self.bluetoothMedia=snapshot.contains("BT_MEDIA")
+ }
+ self.panelKnown = !state.isEmpty
+ if self.panelKnown {self.lastDark=state=="off"}
  self.refreshLock(keyguard)
  if !self.busy {self.checkCable()}
  self.missingState=state.isEmpty ? self.missingState+1 : 0
- if state=="on" || self.missingState>=3 {
+ if self.bluetoothMedia || state=="on" || self.missingState>=3 {
  self.stopAudio()
  self.retryAudioAt = .distantPast
- } else if state=="off",self.audio?.isRunning != true,Date()>=self.retryAudioAt {
+ } else if Launcher.wantsMacAudio(state,self.bluetoothMedia),self.audio?.isRunning != true,Date()>=self.retryAudioAt {
  let a=Process()
  a.executableURL=URL(fileURLWithPath:Bundle.main.bundlePath+"/Contents/Helpers/Mirror.app/Contents/MacOS/GalaxyAudio")
  var env=ProcessInfo.processInfo.environment
@@ -472,14 +518,15 @@ class Launcher:NSObject,NSApplicationDelegate {
  var locked:Bool?
  var busy=false
  var restoreAfterUnlock=true
- let lockKey=NSButton()
+ let panelKey=NSButton()
  var titleTop:CGFloat=0
  var cap:Panel!
  let shot=KeyButton()
  let more=KeyButton()
  var lockRevision=0,lastDark=false
  var panelPipe=Pipe()
- var opening=false
+ var panelPending=false
+ var panelKnown=false
  func panelState(_ dev:String)->String {
  let result=run("/opt/homebrew/bin/adb",["-s",dev,"shell","dumpsys SurfaceFlinger --displays | grep -E 'connectionType=|powerMode='"])
  return parsePanel(result)
@@ -496,11 +543,28 @@ class Launcher:NSObject,NSApplicationDelegate {
  }
  return ""
  }
+ // A modal run loop inside a main-queue callback blocks ended() on disconnect.
+ var lockNotice:NSAlert?
+ @objc func dismissLockNotice(){
+ lockNotice?.window.orderOut(nil)
+ lockNotice=nil
+ }
+ func showLockNotice(_ message:String){
+ dismissLockNotice()
+ let alert=NSAlert()
+ alert.messageText="Mirror";alert.informativeText=message
+ let button=alert.addButton(withTitle:"好")
+ button.target=self;button.action=#selector(dismissLockNotice)
+ lockNotice=alert
+ alert.window.level = .floating
+ alert.window.center()
+ alert.window.makeKeyAndOrderFront(nil)
+ }
  func report(_ title:String,_ message:String){
  let a=NSAlert();a.messageText=title;a.informativeText=message
  app.activate(ignoringOtherApps:true);a.runModal()
  }
- func actionMenu(_ state:String)->NSMenu {
+ func actionMenu()->NSMenu {
  let m=NSMenu();m.autoenablesItems=false
  func item(_ title:String,_ symbol:String,_ tag:Int,_ key:String="",_ mods:NSEvent.ModifierFlags = .option){
  let i=NSMenuItem(title:title,action:#selector(choose(_:)),keyEquivalent:key)
@@ -508,9 +572,13 @@ class Launcher:NSObject,NSApplicationDelegate {
  i.image=NSImage(systemSymbolName:symbol,accessibilityDescription:nil)
  m.addItem(i)
  }
- let route=NSMenuItem(title:"亮屏时手机出声 · 熄屏时 Mac 出声",action:nil,keyEquivalent:"");route.isEnabled=false;m.addItem(route)
- if state != "off"{item("熄灭手机屏幕","moon",101,"o")}
- if state != "on"{item("点亮手机屏幕","sun.max",102,"o",[.option,.shift])}
+ let route=NSMenuItem(title:bluetoothMedia ? "蓝牙音频已连接 · 手机直接播放" : "亮屏时手机出声 · 熄屏时 Mac 出声",action:nil,keyEquivalent:"");route.isEnabled=false;m.addItem(route)
+ let lockItem=NSMenuItem(title:locked == true ? "使用 Touch ID 解锁手机" : locked == false ? "锁定手机" : "正在检查锁屏状态",action:#selector(lockTap(_:)),keyEquivalent:"")
+ lockItem.target=self
+ lockItem.tag=locked == true ? 1 : 0
+ lockItem.image=NSImage(systemSymbolName:locked == true ? "lock.open" : "lock",accessibilityDescription:nil)
+ lockItem.isEnabled = locked != nil && !busy && !panelPending && !switching
+ m.addItem(lockItem)
  m.addItem(.separator())
  let position=lastFrame ?? bar.frame
  if position.midX < (bar.screen ?? NSScreen.main)!.visibleFrame.midX {
@@ -531,29 +599,39 @@ class Launcher:NSObject,NSApplicationDelegate {
  return m
  }
  @objc func showActions(_ sender:NSButton){
- guard !opening else{return}
- opening=true
- let dev=device
- DispatchQueue.global(qos:.userInitiated).async {
- let state=self.panelState(dev)
- DispatchQueue.main.async{
- self.opening=false
- guard self.bar.isVisible else{return}
- let menu=self.actionMenu(state)
+ guard bar.isVisible else{return}
+ let menu=actionMenu()
  let point=NSPoint(x:self.cap.frame.maxX-menu.size.width,y:self.cap.frame.minY)
  menu.popUp(positioning:nil,at:point,in:nil)
  self.more.hover=false;self.more.needsDisplay=true
  }
+ func refreshPanelKey(){
+ let hint=panelKnown ? (lastDark ? "点亮手机屏幕（⌥ ⇧ O）" : "熄灭手机屏幕（⌥ O）") : "正在检查屏幕状态"
+ let symbol=panelKnown ? (lastDark ? "sun.max" : "moon") : "circle.dotted"
+ panelKey.image=NSImage(systemSymbolName:symbol,accessibilityDescription:nil)?.withSymbolConfiguration(.init(pointSize:17,weight:.medium))
+ panelKey.toolTip=hint;panelKey.setAccessibilityLabel(hint)
+ panelKey.isEnabled=panelKnown && !busy && !panelPending && !switching
  }
+ @objc func togglePanel(_ sender:NSButton){
+ guard panelKey.isEnabled,mirror?.isRunning==true,!switching,!busy,!panelPending else{return}
+ setPanel(lastDark)
  }
  func setPanel(_ on:Bool){
  guard mirror?.isRunning==true else{return}
+ let dev=device,epoch=routingEpoch
  do {try panelPipe.fileHandleForWriting.write(contentsOf:Data([on ? 49 : 48]))}
  catch {report("屏幕切换失败","请重新连接手机。");return}
- let dev=device
+ panelPending=true;refreshPanelKey()
  DispatchQueue.global().asyncAfter(deadline:.now()+0.65){
  let s=self.panelState(dev)
- if s != (on ? "on":"off") {DispatchQueue.main.async{self.report("未确认屏幕状态","请检查手机是否已锁屏，或点投屏画面后使用左 Option 加 O 熄屏、左 Option 加 Shift 加 O 亮屏。")}}
+ DispatchQueue.main.async{
+ guard epoch==self.routingEpoch else{return}
+ self.panelPending=false
+ self.panelKnown = !s.isEmpty
+ if self.panelKnown {self.lastDark=s=="off"}
+ self.refreshPanelKey()
+ if s != (on ? "on":"off") {self.report("未确认屏幕状态","请检查手机是否已锁屏，或点投屏画面后使用左 Option 加 O 熄屏、左 Option 加 Shift 加 O 亮屏。")}
+ }
  }
  }
  @objc func choose(_ item:NSMenuItem){
@@ -567,10 +645,28 @@ class Launcher:NSObject,NSApplicationDelegate {
  lastCandidate=nil
  follow()
  } catch {report("贴靠失败","请重新打开投屏。")}
- case 101,102:setPanel(item.tag==102)
  case 3,4,187:if let b=buttons.first(where:{$0.tag==item.tag}){tap(b)}
  case 204:DispatchQueue.main.async {app.terminate(nil)}
- case 203:report("快捷键一览","点投屏画面后，使用左侧 Option（⌥）\n\n⌥ O　　　 熄灭手机屏幕\n⌥ ⇧ O　　 点亮手机屏幕\n⌥ H　　　 返回桌面\n⌥ B　　　 返回上一级\n⌥ S　　　 最近任务\n\n中文输入：点手机输入框，用 Mac 英文键盘打拼音，在手机微信输入法选字。复制的图片和文字可从关联设备提示中选择。")
+ case 203:report("快捷键一览","""
+先点一下投屏画面，再使用快捷键。
+
+触控板与鼠标
+双指滑动　滚动或翻页
+双指捏合／张开　围绕指针缩放
+Control + 按住拖动　绕画面中心缩放或旋转
+右 Option + 方向键　在指针所在位置滑动
+
+以下使用左 Option（⌥）
+⌥ O ／ ⌥ ⇧ O　熄屏／亮屏
+⌥ H ／ ⌥ B ／ ⌥ S　主页／返回／最近任务
+⌥ N ／ ⌥ ⇧ N　展开／收起通知栏
+⌥ Z ／ ⌥ ⇧ Z　暂停／恢复投屏画面
+
+文件与输入
+拖入普通文件　传到手机「下载」文件夹
+拖入 APK　尝试安装应用
+中文输入　用 Mac 英文键盘打拼音，在手机微信输入法选字。复制的图片和文字可从关联设备提示中选择。
+""")
  default:break
  }
  }
@@ -588,6 +684,16 @@ class Launcher:NSObject,NSApplicationDelegate {
  let edits=NSMenuItem();menu.addItem(edits);let edit=NSMenu(title:"编辑");edits.submenu=edit
  for (t,a,k) in [("剪切","cut:","x"),("拷贝","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")]{edit.addItem(withTitle:t,action:Selector(a),keyEquivalent:k)}
  app.mainMenu=menu
+ NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(didChangeSpace(_:)),name:NSWorkspace.activeSpaceDidChangeNotification,object:nil)
+ connectOnDesktop()
+ }
+ var waitingForDesktop=false
+ var desktopActive=true
+ func connectOnDesktop(){
+ guard !quitting else{return}
+ desktopActive=MirrorDesktop.active()
+ guard desktopActive else{waitingForDesktop=true;return}
+ waitingForDesktop=false
  queue.async {
  let dev=run("/bin/zsh",[root+"connect"])
  DispatchQueue.main.async { self.start(dev,nil,recoveryDark:CommandLine.arguments.contains("--resume-asleep") ? false : nil) }
@@ -662,6 +768,14 @@ class Launcher:NSObject,NSApplicationDelegate {
  }
  func ended(_ proc:Process){
  guard mirror === proc,!quitting else{return}
+ // The window can close while scrcpy is showing its disconnect overlay.
+ // Do not let automatic USB promotion or Wi-Fi recovery reopen it.
+ if proc.terminationReason == .exit && proc.terminationStatus == 42 {
+ os_log("Mirror: explicit window close")
+ app.terminate(nil)
+ return
+ }
+ os_log("Mirror: video exit status=%{public}d wired=%{public}d switching=%{public}d",proc.terminationStatus,device==usbID ? 1:0,switching ? 1:0)
  endRouting()
  let promote=switching
  let wired=device==usbID
@@ -671,21 +785,34 @@ class Launcher:NSObject,NSApplicationDelegate {
  let dark=lastDark
  recovering=false
  switching=false
- if !promote && (proc.terminationStatus==0 || proc.terminationReason == .uncaughtSignal && [SIGTERM,SIGINT].contains(proc.terminationStatus)) {app.terminate(nil);return}
+ // A generic SDL quit just after launch is not evidence of a red-button click.
+ let now=ProcessInfo.processInfo.systemUptime
+ let earlyExit = !promote && proc.terminationReason == .exit && proc.terminationStatus==0 && now-videoStartedAt<10
+ if !promote && !earlyExit && (proc.terminationStatus==0 || proc.terminationReason == .uncaughtSignal && [SIGTERM,SIGINT].contains(proc.terminationStatus)) {app.terminate(nil);return}
  bar?.orderOut(nil);cap?.orderOut(nil)
  pid=0
+ if earlyExit {
+ guard now-startupRetryAt>60 else {fail("投屏窗口启动后再次退出，已暂停自动重试。");return}
+ startupRetryAt=now
+ os_log("Mirror: retry after early SDL quit")
+ }
  if lost && !repair {fail("无线连接反复断开，已暂停自动重连。");return}
- if wired || promote || repair {
+ if wired || promote || repair || earlyExit {
  usbBlocked=wired && proc.terminationStatus==1
  queue.async {
  let recoveryArgs=repair ? ["--recover",previous] : []
- let next=run("/usr/bin/python3",["-I",root+"discover.py"]+(wired ? ["--wifi"]:recoveryArgs))
+ // A USB re-enumeration can complete while scrcpy displays its disconnect overlay.
+ let args = wired && proc.terminationStatus==1 ? ["--wifi"] : recoveryArgs
+ let next=run("/usr/bin/python3",["-I",root+"discover.py"]+args)
  DispatchQueue.main.async{if !self.quitting{self.start(next,nil,recoveryDark:repair ? dark : nil)}}
  }
  } else if proc.terminationStatus==1 {fail("投屏启动失败，请检查手机连接。")}
  else {app.terminate(nil)}
  }
  func start(_ dev:String,_ old:Int32?,recoveryDark:Bool?=nil){
+ guard !quitting else{return}
+ desktopActive=MirrorDesktop.active()
+ guard desktopActive else{waitingForDesktop=true;return}
  health.reset()
  if dev.isEmpty || dev.hasPrefix("!") {
  let errors = [
@@ -718,7 +845,7 @@ class Launcher:NSObject,NSApplicationDelegate {
  let p=Process();mirror=p
  p.executableURL=URL(fileURLWithPath:Bundle.main.bundlePath+"/Contents/Helpers/Mirror.app/Contents/MacOS/scrcpy")
  var env=ProcessInfo.processInfo.environment;env["PATH"]="/opt/homebrew/bin:/usr/bin:/bin";env["ADB"]="/opt/homebrew/bin/adb";env["SDL_MAC_BACKGROUND_APP"]="1";env["GALAXY_PANEL_PIPE"]="1";p.environment=env;panelPipe=Pipe();p.standardInput=panelPipe
- p.arguments=["-s",dev,"-m","1600","-b","4M","--max-fps=120","--keyboard=uhid","--no-clipboard-autosync","--no-audio","--turn-screen-off","--video-codec=h264","--window-title=Samsung S24 Ultra · \(dev==usbID ? "USB" : "Wi-Fi")","--window-width=\(width)","--window-height=\(h)","--window-x=\(x)","--window-y=\(top)"]
+ p.arguments=["-s",dev,"-m","1600","-b","4M","--max-fps=120","--keyboard=uhid","--no-clipboard-autosync","--no-audio","--turn-screen-off","--video-codec=h264","--video-codec-options=vendor.qti-ext-enc-low-latency.enable:int=1","--window-title=Samsung S24 Ultra · \(dev==usbID ? "USB" : "Wi-Fi")","--window-width=\(width)","--window-height=\(h)","--window-x=\(x)","--window-y=\(top)"]
  if let dark=recoveryDark {
  var args=p.arguments ?? []
  if !dark {args.removeAll{$0=="--turn-screen-off"}}
@@ -726,6 +853,7 @@ class Launcher:NSObject,NSApplicationDelegate {
  }
  p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
  p.terminationHandler={proc in DispatchQueue.main.async {self.ended(proc)}}
+ videoStartedAt=ProcessInfo.processInfo.systemUptime
  do{try p.run()}catch{fail("无法启动 scrcpy。");return}
  }
  if bar != nil {
@@ -733,7 +861,7 @@ class Launcher:NSObject,NSApplicationDelegate {
  mirrorWindowID=nil;lastCandidate=nil;lastFrame=nil;missingSince=nil;pendingEdge=nil
  expectedVideo=CGSize(width:CGFloat(width)/density,height:CGFloat(h)/density)
  retryAudioAt = .distantPast;missingState=0
- routingEpoch+=1;checkAudio(routingEpoch)
+ panelPending=false;panelKnown=false;refreshPanelKey();routingEpoch+=1;checkAudio(routingEpoch)
  return
  }
  let y=old == nil ? NSScreen.main!.frame.maxY-CGFloat(h)-138 : screen.minY+12
@@ -742,8 +870,7 @@ class Launcher:NSObject,NSApplicationDelegate {
  expectedVideo=CGSize(width:CGFloat(width)/density,height:CGFloat(h)/density)
  mirrorWindowID=nil;lastCandidate=nil;lastFrame=nil
  bar.animationBehavior = .none
- bar.collectionBehavior = [.stationary,.canJoinAllApplications,.ignoresCycle]
- NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(didChangeSpace(_:)),name:NSWorkspace.activeSpaceDidChangeNotification,object:nil)
+ bar.collectionBehavior = [.stationary,.canJoinAllApplications,.fullScreenNone,.ignoresCycle]
  bar.isOpaque=false;bar.backgroundColor = .clear;bar.hasShadow=true
  let bg=NSVisualEffectView(frame:bar.contentView!.bounds)
  bg.material = .popover;bg.state = .active;bg.blendingMode = .behindWindow
@@ -758,16 +885,16 @@ class Launcher:NSObject,NSApplicationDelegate {
  bar.contentView!.addSubview(b);buttons.append(b)
  }
  pid=old ?? mirror!.processIdentifier
- routingEpoch += 1;checkAudio(routingEpoch)
- DispatchQueue.main.asyncAfter(deadline:.now()+1.2){ NSRunningApplication(processIdentifier:self.pid)?.activate(options:[.activateAllWindows]) }
+ panelPending=false;panelKnown=false;refreshPanelKey();routingEpoch += 1;checkAudio(routingEpoch)
+ DispatchQueue.main.asyncAfter(deadline:.now()+1.2){ guard self.desktopActive,MirrorDesktop.active(),self.bar.isVisible,self.bar.isOnActiveSpace else{return}; NSRunningApplication(processIdentifier:self.pid)?.activate(options:[.activateAllWindows]) }
  shot.tag=120 // Android KEYCODE_SYSRQ triggers the system screenshot.
  shot.isBordered=false;shot.target=self;shot.action=#selector(tap(_:))
  shot.toolTip="手机截图（保存到手机相册）";shot.setAccessibilityLabel("手机截图")
  bar.contentView!.addSubview(shot)
  more.tag=1002;more.isBordered=false;more.target=self;more.action=#selector(showActions(_:))
- more.toolTip="屏幕开关、左右贴靠与快捷键";more.setAccessibilityLabel("更多操作与快捷键")
- lockKey.isBordered=false;lockKey.target=self;lockKey.action=#selector(lockTap(_:));lockKey.imagePosition = .imageOnly
- bar.contentView!.addSubview(lockKey);refreshLock(nil)
+ more.toolTip="锁屏与解锁、左右贴靠与快捷键";more.setAccessibilityLabel("更多操作与快捷键")
+ panelKey.isBordered=false;panelKey.target=self;panelKey.action=#selector(togglePanel(_:));panelKey.imagePosition = .imageOnly
+ bar.contentView!.addSubview(panelKey);refreshLock(nil)
  cap=Panel(contentRect:NSRect(x:0,y:0,width:38,height:30),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
  cap.level=NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1);cap.collectionBehavior=bar.collectionBehavior;cap.hidesOnDeactivate=false;cap.hasShadow=false;cap.isOpaque=false;cap.backgroundColor = .clear;cap.animationBehavior = .none;cap.isReleasedWhenClosed=false
  more.frame=cap.contentView!.bounds;more.autoresizingMask=[.width,.height];cap.contentView!.addSubview(more)
@@ -775,6 +902,13 @@ class Launcher:NSObject,NSApplicationDelegate {
  Timer.scheduledTimer(withTimeInterval:0.075,repeats:true){[weak self] _ in self?.follow()}
  }
  @objc func didChangeSpace(_ note:Notification){
+ desktopActive=MirrorDesktop.active()
+ if waitingForDesktop {
+ DispatchQueue.main.asyncAfter(deadline:.now()+0.5){ [weak self] in
+ guard let self=self,self.waitingForDesktop else{return}
+ self.connectOnDesktop()
+ }
+ }
  // Spaces manages visibility. Do not move or re-order the panel during a transition.
  lastCandidate=nil; pendingEdge=nil
  resumeAt=ProcessInfo.processInfo.systemUptime+0.45
@@ -806,7 +940,7 @@ class Launcher:NSObject,NSApplicationDelegate {
  }
  func follow(){
  let now=ProcessInfo.processInfo.systemUptime
- guard now>=resumeAt else{return}
+ guard desktopActive,now>=resumeAt else{return}
  if lastFrame != nil && !bar.isOnActiveSpace && bar.isVisible {missingSince=nil;return}
  guard let list=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],0) as? [[String:Any]],
  let frame=mirrorRect(list,top:NSScreen.screens.first?.frame.maxY ?? 0),
@@ -840,7 +974,7 @@ class Launcher:NSObject,NSApplicationDelegate {
  if bar.frame != frame {
  bar.dock(frame) 
  }
- let controls=[shot]+buttons+[lockKey]
+ let controls=[shot]+buttons+[panelKey]
  let count=CGFloat(controls.count)
  let slot=min(108,w/count)
  let offset=(w-count*slot)/2
@@ -858,7 +992,7 @@ class Launcher:NSObject,NSApplicationDelegate {
  queue.async { _=run("/opt/homebrew/bin/adb",args)}
  }
  func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{if let modal=app.modalWindow {modal.makeKeyAndOrderFront(nil);return false}
- if pid>0,let target=NSRunningApplication(processIdentifier:pid) {
+ if pid>0,MirrorDesktop.active(),let target=NSRunningApplication(processIdentifier:pid) {
  target.unhide()
  target.activate(options:[.activateAllWindows])
  mirrorWasActive=false
@@ -875,15 +1009,15 @@ class Launcher:NSObject,NSApplicationDelegate {
  let until=ProcessInfo.processInfo.systemUptime+1.5
  while children.contains(where:{$0.isRunning}) && ProcessInfo.processInfo.systemUptime<until {Thread.sleep(forTimeInterval:0.025)}
  for child in children where child.isRunning {kill(child.processIdentifier,SIGKILL)}
+ let cleanup=run("/usr/bin/python3",["-I",root+"discover.py","--release-idle"])
+ os_log("Mirror: ADB cleanup %{public}@",cleanup)
  }
 }
 extension Launcher {
  func refreshLock(_ state:Bool?) {
  guard !busy else{return}
  locked=state
- lockKey.image=NSImage(systemSymbolName:state == true ? "lock" : state == false ? "lock.open" : "lock.slash", accessibilityDescription:nil)?.withSymbolConfiguration(.init(pointSize:17,weight:.medium))
- let hint=state == true ? "使用 Touch ID 解锁手机" : state == false ? "锁定手机" : "正在检查锁屏状态"
- lockKey.toolTip=hint;lockKey.setAccessibilityLabel(hint);lockKey.isEnabled=state != nil
+ refreshPanelKey()
  }
  func layoutMenu(_ rect:NSRect) {
  let area=NSRect(x:rect.maxX-41,y:titleTop-31,width:38,height:30)
@@ -913,13 +1047,14 @@ extension Launcher {
  a.addButton(withTitle:"取消");a.addButton(withTitle:"移除")
  if a.runModal() == .alertSecondButtonReturn && !MirrorVault.forget(){report("移除失败","请检查登录钥匙串。")}
  }
- @objc func lockTap(_ sender:NSButton) {
- guard !busy,let was=locked,let proc=mirror,proc.isRunning,!switching else{return}
+ @objc func lockTap(_ sender:NSMenuItem) {
+ guard !busy,!panelPending,let was=locked,was == (sender.tag == 1),let proc=mirror,proc.isRunning,!switching else{return}
+ dismissLockNotice()
  let dev=device,expected=usbID,epoch=routingEpoch
- lockRevision+=1;busy=true;lockKey.isEnabled=false
+ lockRevision+=1;busy=true;panelKey.isEnabled=false
  func done(_ message:String?=nil) {
  lockRevision+=1;busy=false;refreshLock(locked)
- if let m=message {report("Mirror",m)}
+ if let m=message {showLockNotice(m)}
  }
  func current()->Bool { !self.quitting && !self.switching && self.routingEpoch==epoch && proc.isRunning && self.device==dev }
  let restoreOff=was ? restoreAfterUnlock : false

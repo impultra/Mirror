@@ -11,6 +11,25 @@ def edit(file, before, after):
  p.write_text(s.replace(before,after,1))
 marker='static enum scrcpy_exit_code\nevent_loop('
 edit('scrcpy',marker,(root/'panel.inc').read_text()+marker)
+# Explicit user close takes precedence over a concurrent reconnect.
+# SDL also synthesizes QUIT for SIGINT during transport changes.
+# Only an actual window close or the scrcpy quit shortcut has user intent.
+edit('scrcpy', 'static enum scrcpy_exit_code\nevent_loop(',
+     'bool mirror_user_closed;\nstatic enum scrcpy_exit_code\nevent_loop(')
+edit('scrcpy', 'case SDL_EVENT_QUIT:', '''case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            case SDL_EVENT_QUIT:
+                if (panel_event && event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) mirror_user_closed = true;''')
+edit('screen', 'case SDL_EVENT_QUIT:', '''case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            case SDL_EVENT_QUIT: {
+                extern bool mirror_user_closed;
+                if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && getenv("GALAXY_PANEL_PIPE")) mirror_user_closed = true;
+            }''')
+edit('input_manager', 'sc_push_event(SDL_EVENT_QUIT);', '''extern bool mirror_user_closed;
+                    if (getenv("GALAXY_PANEL_PIPE")) mirror_user_closed = true;
+                    sc_push_event(SDL_EVENT_QUIT);''')
+edit('scrcpy', '    return ret;\n}', '''    // Private exit status shared with Launcher.ended, after normal cleanup.
+    return mirror_user_closed ? (enum scrcpy_exit_code) 42 : ret;
+}''')
 loop='while (SDL_WaitEvent(&event)) {'
 edit('scrcpy',loop,'''if(has_screen && getenv("GALAXY_PANEL_PIPE")){
         // Reserve scrcpy's static user events before allocating the panel ID.
@@ -22,17 +41,61 @@ edit('scrcpy',loop,'''if(has_screen && getenv("GALAXY_PANEL_PIPE")){
             if(t) SDL_DetachThread(t);
         }
     }
-    '''+loop+'''
+    for (;;) {
+        if (swipe.active) {
+            Uint64 now = SDL_GetTicks();
+            if (now >= swipe.next) swipe_tick(s, now, false);
+        }
+        if (drag.deadline && SDL_GetTicks() >= drag.deadline) drag_end(s);
+        if (pinch.deadline && SDL_GetTicks() >= pinch.deadline) pinch_end(s);
+        if (swipe.active || drag.deadline || pinch.deadline) {
+            Uint64 now = SDL_GetTicks();
+            Uint64 next = swipe.active ? swipe.next : drag.deadline;
+            if (pinch.deadline && (!next || pinch.deadline<next)) next=pinch.deadline;
+            if (!SDL_WaitEventTimeout(&event, next > now ? next-now : 0)) continue;
+        } else if (!SDL_WaitEvent(&event)) break;
+        if (panel_event && swipe_event(s, &event)) continue;
         if(panel_event && event.type==panel_event){
             panel_action(s,event.user.code);
             continue;
         }''')
+edit('scrcpy','ret = event_loop(s, options->window);','''ret = event_loop(s, options->window);
+    if (panel_event) {
+        mirror_remove_scroll();
+        pinch_end(s);
+        drag_end(s);
+    }''')
 show='    sc_sdl_show_window(screen->window);\n    sc_screen_update_content_rect(screen);'
-edit('screen',show,'''    if(getenv("GALAXY_PANEL_PIPE")){
-        extern void mirror_place(SDL_Window *,int,int,int,int);
-        mirror_place(screen->window,screen->req.width,screen->req.height,y,0);
+edit('screen','#define DISPLAY_MARGINS 96','''#define DISPLAY_MARGINS 96
+extern void mirror_place(SDL_Window *,int,int,int,int);
+static bool mirror_layout(struct sc_screen *screen, struct sc_size content) {
+    if (!getenv("GALAXY_PANEL_PIPE") || !screen->req.width || !screen->req.height)
+        return false;
+    if (SDL_GetWindowFlags(screen->window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED))
+        return false;
+    mirror_place(screen->window,screen->req.width,screen->req.height,
+                 content.width > content.height,0);
+    return true;
+}''')
+edit('screen',show,'    mirror_layout(screen, screen->content_size);\n'+show)
+# Mirror owns its fixed frame even when a session suppresses scrcpy auto-resize.
+edit('screen','    if (resize) {','''    if (getenv("GALAXY_PANEL_PIPE") && screen->req.width && screen->req.height) {
+        screen->content_size = new_content_size;
+        screen->resize_pending = !mirror_layout(screen, new_content_size);
+        return;
     }
-'''+show)
+    if (resize) {''')
+edit('screen','    compute_content_rect(window_size, screen->content_size,','''    // Reconcile delayed Cocoa/SDL size events before mapping pixels and input.
+    if (getenv("GALAXY_PANEL_PIPE") && window_size.width && window_size.height
+            && ((window_size.width > window_size.height) !=
+                (screen->content_size.width > screen->content_size.height))
+            && mirror_layout(screen, screen->content_size))
+        window_size = sc_screen_get_window_size(screen);
+    compute_content_rect(window_size, screen->content_size,''')
+edit('screen','    struct sc_size target_size = new_content_size;', '''    if (mirror_layout(screen, new_content_size)) return;
+    struct sc_size target_size = new_content_size;''')
+edit('screen','if (screen->window_aspect_ratio_lock) {',
+     'if (screen->window_aspect_ratio_lock && !getenv("GALAXY_PANEL_PIPE")) {')
 edit('util/sdl','#include "sdl.h"', '#include "sdl.h"\n#include <os/log.h>')
 edit('util/sdl','bool ok = SDL_RenderPresent(renderer);','''bool ok = SDL_RenderPresent(renderer);
     if (ok && getenv("GALAXY_PANEL_PIPE")) {
